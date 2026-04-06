@@ -5,6 +5,9 @@
 
 
 import math
+import csv
+import os
+from collections import defaultdict
 
 import numpy as np
 import torch as th
@@ -13,6 +16,129 @@ import enum
 from .diffusion_utils import discretized_gaussian_log_likelihood, normal_kl
 
 from cache_functions import cache_init
+
+
+def _ensure_parent(path):
+    directory = os.path.dirname(path)
+    if directory and not os.path.exists(directory):
+        os.makedirs(directory, exist_ok=True)
+
+
+def _write_gpu_usage_csv(path, records):
+    if not path:
+        return
+    _ensure_parent(path)
+    fieldnames = [
+        "timestamp",
+        "step",
+        "layer",
+        "module",
+        "cache_type",
+        "device_index",
+        "gpu_util",
+        "mem_util",
+        "mem_used_mb",
+        "mem_total_mb",
+    ]
+    file_exists = os.path.exists(path)
+    with open(path, "a", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fieldnames)
+        if not file_exists or handle.tell() == 0:
+            writer.writeheader()
+        for record in records:
+            writer.writerow({key: record.get(key) for key in fieldnames})
+
+
+def _summarize_gpu_usage(records):
+    per_layer_gpu = defaultdict(list)
+    per_layer_mem = defaultdict(list)
+    for record in records:
+        layer = record.get("layer")
+        if layer is None:
+            continue
+        gpu_val = record.get("gpu_util")
+        mem_val = record.get("mem_util")
+        if gpu_val is not None:
+            per_layer_gpu[layer].append(float(gpu_val))
+        if mem_val is not None:
+            per_layer_mem[layer].append(float(mem_val))
+    lines = []
+    for layer in sorted(per_layer_gpu):
+        gpu_vals = per_layer_gpu[layer]
+        mem_vals = per_layer_mem.get(layer, [])
+        gpu_avg = np.mean(gpu_vals) if gpu_vals else 0.0
+        gpu_max = np.max(gpu_vals) if gpu_vals else 0.0
+        if mem_vals:
+            mem_avg = np.mean(mem_vals)
+            mem_max = np.max(mem_vals)
+            lines.append(f"  layer {layer:02d}: gpu {gpu_avg:.2f}% (max {gpu_max:.2f}%), mem {mem_avg:.2f}% (max {mem_max:.2f}%)")
+        else:
+            lines.append(f"  layer {layer:02d}: gpu {gpu_avg:.2f}% (max {gpu_max:.2f}%)")
+    return lines
+
+
+def _write_block_timing_csv(path, records):
+    if not path:
+        return
+    _ensure_parent(path)
+    fieldnames = [
+        "timestamp",
+        "step",
+        "layer",
+        "cache_type",
+        "device_index",
+        "attn_ms",
+        "mlp_ms",
+        "block_ms",
+        "block_flops",
+        "estimated_util_percent",
+    ]
+    file_exists = os.path.exists(path)
+    with open(path, "a", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fieldnames)
+        if not file_exists or handle.tell() == 0:
+            writer.writeheader()
+        for record in records:
+            writer.writerow({key: record.get(key) for key in fieldnames})
+
+
+def _summarize_block_timing(records):
+    per_layer_block = defaultdict(list)
+    per_layer_attn = defaultdict(list)
+    per_layer_mlp = defaultdict(list)
+    per_layer_util = defaultdict(list)
+    for record in records:
+        layer = record.get("layer")
+        if layer is None:
+            continue
+        block_ms = record.get("block_ms")
+        attn_ms = record.get("attn_ms")
+        mlp_ms = record.get("mlp_ms")
+        util = record.get("estimated_util_percent")
+        if block_ms is not None:
+            per_layer_block[layer].append(float(block_ms))
+        if attn_ms is not None:
+            per_layer_attn[layer].append(float(attn_ms))
+        if mlp_ms is not None:
+            per_layer_mlp[layer].append(float(mlp_ms))
+        if util is not None:
+            per_layer_util[layer].append(float(util))
+    lines = []
+    for layer in sorted(per_layer_block):
+        block_avg = np.mean(per_layer_block[layer]) if per_layer_block[layer] else 0.0
+        attn_avg = np.mean(per_layer_attn[layer]) if per_layer_attn[layer] else 0.0
+        mlp_avg = np.mean(per_layer_mlp[layer]) if per_layer_mlp[layer] else 0.0
+        util_vals = per_layer_util.get(layer, [])
+        if util_vals:
+            util_avg = np.mean(util_vals)
+            lines.append(
+                f"  layer {layer:02d}: total {block_avg:.4f} ms, attn {attn_avg:.4f} ms, mlp {mlp_avg:.4f} ms, est util {util_avg:.2f}%"
+            )
+        else:
+            lines.append(
+                f"  layer {layer:02d}: total {block_avg:.4f} ms, attn {attn_avg:.4f} ms, mlp {mlp_avg:.4f} ms"
+            )
+    return lines
 
 def mean_flat(tensor):
     """
@@ -527,6 +653,28 @@ class GaussianDiffusion:
         
         if cache_dic['test_FLOPs'] == True:
             print(cache_dic['flops'] * 1e-12, "TFLOPs")
+        if cache_dic.get("log_gpu_usage") and cache_dic.get("gpu_usage_log"):
+            log_records = cache_dic["gpu_usage_log"]
+            log_path = cache_dic.get("gpu_usage_log_path")
+            if log_path:
+                _write_gpu_usage_csv(log_path, log_records)
+                print(f"GPU usage records appended to {log_path}")
+            summary = _summarize_gpu_usage(log_records)
+            if summary:
+                print("GPU utilization per block (averaged across timesteps):")
+                for line in summary:
+                    print(line)
+        if cache_dic.get("log_block_utilization") and cache_dic.get("block_timing_log"):
+            block_records = cache_dic["block_timing_log"]
+            block_path = cache_dic.get("block_util_log_path")
+            if block_path:
+                _write_block_timing_csv(block_path, block_records)
+                print(f"Block timing records appended to {block_path}")
+            summary = _summarize_block_timing(block_records)
+            if summary:
+                print("Per-block timing/utilization summary (averaged across timesteps):")
+                for line in summary:
+                    print(line)
 
     def ddim_sample(
         self,

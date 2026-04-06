@@ -108,6 +108,14 @@ def main(args):
     pbar = range(iterations)
     pbar = tqdm(pbar) if rank == 0 else pbar
     total = 0
+    gpu_usage_log_path = None
+    if args.gpu_usage_log_path:
+        suffix = f".rank{rank}" if dist.get_world_size() > 1 else ""
+        gpu_usage_log_path = f"{args.gpu_usage_log_path}{suffix}"
+    block_util_log_path = None
+    if args.block_util_log_path:
+        suffix = f".rank{rank}" if dist.get_world_size() > 1 else ""
+        block_util_log_path = f"{args.block_util_log_path}{suffix}"
 
     for _ in pbar:
         # Sample inputs:
@@ -132,6 +140,12 @@ def main(args):
         model_kwargs['ratio_scheduler']   = args.ratio_scheduler
         model_kwargs['soft_fresh_weight'] = args.soft_fresh_weight
         model_kwargs['test_FLOPs']        = args.test_FLOPs
+        model_kwargs['log_gpu_usage']     = args.log_gpu_usage
+        if gpu_usage_log_path:
+            model_kwargs['gpu_usage_log_path'] = gpu_usage_log_path
+        model_kwargs['log_block_utilization'] = args.log_block_utilization
+        if block_util_log_path:
+            model_kwargs['block_util_log_path'] = block_util_log_path
         
 
         # Sample images:
@@ -191,6 +205,14 @@ if __name__ == "__main__":
     parser.add_argument("--soft-fresh-weight", type=float, default=0.25, # lambda_3 in the paper
                         help="soft weight for updating the stale tokens by adding extra scores.")
     parser.add_argument("--test-FLOPs", action="store_true", default=False)
+    parser.add_argument("--log-gpu-usage", action="store_true", default=False,
+                        help="record per-block GPU utilization using NVML.")
+    parser.add_argument("--gpu-usage-log-path", type=str, default=None,
+                        help="base path for GPU usage CSV logs (rank suffix will be added in DDP).")
+    parser.add_argument("--log-block-utilization", action="store_true", default=False,
+                        help="record per-block timing and estimated utilization using CUDA events.")
+    parser.add_argument("--block-util-log-path", type=str, default=None,
+                        help="base path for block timing CSV logs (rank suffix will be added in DDP).")
     #parser.add_argument("--merge-weight", type=float, default=0.0) # never used in the paper, just for exploration
 
     args = parser.parse_args()

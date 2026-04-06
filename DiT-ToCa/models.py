@@ -13,10 +13,85 @@ import torch
 import torch.nn as nn
 import numpy as np
 import math
+import time
+import atexit
+from functools import lru_cache
 #from timm.models.vision_transformer import PatchEmbed, Attention, Mlp
 from timm.models.vision_transformer import PatchEmbed, Mlp
 #import os.path as osp
 from cache_functions import global_force_fresh, cache_cutfresh, update_cache, force_init, Attention, cal_type
+
+try:
+    import pynvml
+    pynvml.nvmlInit()
+    atexit.register(pynvml.nvmlShutdown)
+    _NVML_AVAILABLE = True
+except Exception:
+    pynvml = None
+    _NVML_AVAILABLE = False
+
+_SM_TO_CORES = {
+    (9, 0): 128,
+    (8, 9): 128,
+    (8, 6): 128,
+    (8, 0): 64,
+    (7, 5): 64,
+    (7, 2): 64,
+    (7, 0): 64,
+    (6, 1): 128,
+    (6, 0): 64,
+    (5, 3): 128,
+    (5, 2): 128,
+    (5, 0): 128,
+    (3, 7): 192,
+}
+
+
+def _cuda_cores_per_sm(major, minor):
+    return _SM_TO_CORES.get((major, minor), _SM_TO_CORES.get((major, 0), 64))
+
+
+@lru_cache(maxsize=None)
+def _estimate_device_peak_flops(device_index):
+    props = torch.cuda.get_device_properties(device_index)
+    cores_per_sm = _cuda_cores_per_sm(props.major, props.minor)
+    clock_khz = getattr(props, "clock_rate", None)
+    if clock_khz is None:
+        clock_khz = getattr(props, "clockRate", None)
+    if clock_khz is None:
+        clock_khz = getattr(props, "core_clock_rate", None)
+    if clock_khz is None:
+        return None
+    clock_hz = float(clock_khz) * 1e3
+    return props.multi_processor_count * cores_per_sm * clock_hz * 2
+
+
+class GPUMonitor:
+    """Lightweight wrapper around NVML to sample per-device utilization."""
+    _handles = {}
+
+    @classmethod
+    def enabled(cls, cache_dic):
+        return bool(cache_dic and cache_dic.get('log_gpu_usage') and _NVML_AVAILABLE)
+
+    @classmethod
+    def sample(cls, device_index):
+        if not _NVML_AVAILABLE or device_index is None:
+            return None
+        handle = cls._handles.get(device_index)
+        if handle is None:
+            handle = pynvml.nvmlDeviceGetHandleByIndex(device_index)
+            cls._handles[device_index] = handle
+        util = pynvml.nvmlDeviceGetUtilizationRates(handle)
+        mem = pynvml.nvmlDeviceGetMemoryInfo(handle)
+        return {
+            "timestamp": time.time(),
+            "gpu_util": float(util.gpu),
+            "mem_util": float(util.memory),
+            "mem_used_mb": float(mem.used) / (1024 ** 2),
+            "mem_total_mb": float(mem.total) / (1024 ** 2),
+            "device_index": device_index,
+        }
 
 
 def modulate(x, shift, scale):
@@ -123,13 +198,29 @@ class DiTBlock(nn.Module):
         B, N, C = x.shape
 
         layer = current['layer']
+        device_index = x.device.index if x.is_cuda else None
+        log_gpu_usage = GPUMonitor.enabled(cache_dic)
+        timing_enabled = bool(cache_dic.get('log_block_utilization')) and (device_index is not None)
+        sync_performed = False
+        block_log = None
+        attn_start = attn_end = None
+        mlp_start = mlp_end = None
+        if timing_enabled:
+            block_log = {
+                "timestamp": time.time(),
+                "step": current.get('step'),
+                "layer": layer,
+                "device_index": device_index,
+            }
 
         # FLOPs calculation initialization
         flops = 0
         test_FLOPs = cache_dic.get('test_FLOPs', False)  # check if test_FLOPs is enabled
-        
+
         # determine current working status
         cal_type(cache_dic, current)
+        if block_log is not None:
+            block_log['cache_type'] = current.get('type')
 
         if current['type'] == 'full':  # Force Activation: Compute all tokens and save them in cache
 
@@ -146,14 +237,28 @@ class DiTBlock(nn.Module):
                 flops += B * C * 6 * C  # Linear FLOPs in adaLN_modulation
 
             current['module'] = 'attn'
-            attn_output, attn_map = self.attn(modulate(self.norm1(x), shift_msa, scale_msa), cache_dic=cache_dic, current=current)
+            attn_input = modulate(self.norm1(x), shift_msa, scale_msa)
+            if timing_enabled:
+                attn_start = torch.cuda.Event(enable_timing=True)
+                attn_start.record()
+            attn_output, attn_map = self.attn(attn_input, cache_dic=cache_dic, current=current)
+            if timing_enabled:
+                attn_end = torch.cuda.Event(enable_timing=True)
+                attn_end.record()
             cache_dic['cache'][-1][layer]['attn'] = attn_output
             cache_dic['attn_map'][-1][layer] = attn_map
             force_init(cache_dic, current, x)
             x = x + gate_msa.unsqueeze(1) * attn_output
 
             current['module'] = 'mlp'
-            mlp_output = self.mlp(modulate(self.norm2(x), shift_mlp, scale_mlp))
+            mlp_input = modulate(self.norm2(x), shift_mlp, scale_mlp)
+            if timing_enabled:
+                mlp_start = torch.cuda.Event(enable_timing=True)
+                mlp_start.record()
+            mlp_output = self.mlp(mlp_input)
+            if timing_enabled:
+                mlp_end = torch.cuda.Event(enable_timing=True)
+                mlp_end.record()
             cache_dic['cache'][-1][layer]['mlp'] = mlp_output
             force_init(cache_dic, current, x)
             x = x + gate_mlp.unsqueeze(1) * mlp_output
@@ -161,9 +266,9 @@ class DiTBlock(nn.Module):
             # MLP FLOPs
             if test_FLOPs:
                 mlp_hidden_dim = int(C * 4)  # Assuming mlp_ratio = 4
-                flops += B * N * C * mlp_hidden_dim * 2 # First projection
-                flops += B * N * mlp_hidden_dim * C * 2# Second projection
-                flops += B * N * mlp_hidden_dim * 6 # GELU activation
+                flops += B * N * C * mlp_hidden_dim * 2  # First projection
+                flops += B * N * mlp_hidden_dim * C * 2  # Second projection
+                flops += B * N * mlp_hidden_dim * 6  # GELU activation
 
         elif current['type'] == 'ToCa':  # Partial Computation: Compute only fresh tokens and save them in cache, no attention token computation in the final version
             
@@ -184,7 +289,14 @@ class DiTBlock(nn.Module):
 
             current['module'] = 'mlp'
             fresh_indices, fresh_tokens = cache_cutfresh(cache_dic, x, current)
-            fresh_tokens = self.mlp(modulate(self.norm2(fresh_tokens), shift_mlp, scale_mlp))
+            mlp_input = modulate(self.norm2(fresh_tokens), shift_mlp, scale_mlp)
+            if timing_enabled:
+                mlp_start = torch.cuda.Event(enable_timing=True)
+                mlp_start.record()
+            fresh_tokens = self.mlp(mlp_input)
+            if timing_enabled:
+                mlp_end = torch.cuda.Event(enable_timing=True)
+                mlp_end.record()
             update_cache(fresh_indices, fresh_tokens=fresh_tokens, cache_dic=cache_dic, current=current)
             
             x = x + gate_mlp.unsqueeze(1) * cache_dic['cache'][-1][layer]['mlp']
@@ -194,9 +306,9 @@ class DiTBlock(nn.Module):
             if test_FLOPs:
                 B_fresh, N_fresh, C_fresh = fresh_tokens.shape
                 mlp_hidden_dim = int(C_fresh * 4)  # Assuming mlp_ratio = 4
-                flops += B_fresh * N_fresh * C_fresh * mlp_hidden_dim * 2 # First projection
-                flops += B_fresh * N_fresh * mlp_hidden_dim * C_fresh * 2 # Second projection
-                flops += B_fresh * N_fresh * mlp_hidden_dim * 6 # GELU activation
+                flops += B_fresh * N_fresh * C_fresh * mlp_hidden_dim * 2  # First projection
+                flops += B_fresh * N_fresh * mlp_hidden_dim * C_fresh * 2  # Second projection
+                flops += B_fresh * N_fresh * mlp_hidden_dim * 6  # GELU activation
 
         elif current['type'] == 'FORA':
             
@@ -213,7 +325,7 @@ class DiTBlock(nn.Module):
 
             current['module'] = 'mlp'
             x = x + gate_mlp.unsqueeze(1) * cache_dic['cache'][-1][layer]['mlp']
-        
+
         else:
             current['module'] = 'skipped'
             if current['layer'] == 27:
@@ -224,8 +336,44 @@ class DiTBlock(nn.Module):
         if current['layer'] == 27:
             cache_dic['cache'][-1]['noise'] = x
 
-        return x
+        if timing_enabled:
+            torch.cuda.synchronize(device_index)
+            sync_performed = True
+            attn_ms = attn_start.elapsed_time(attn_end) if (attn_start and attn_end) else 0.0
+            mlp_ms = mlp_start.elapsed_time(mlp_end) if (mlp_start and mlp_end) else 0.0
+            block_ms = attn_ms + mlp_ms
+            block_flops = float(flops)
+            block_log['attn_ms'] = attn_ms
+            block_log['mlp_ms'] = mlp_ms
+            block_log['block_ms'] = block_ms
+            block_log['block_flops'] = block_flops
+            util = None
+            if block_flops > 0.0 and block_ms > 0.0:
+                peak = cache_dic.get('device_peak_flops')
+                if peak is None and device_index is not None:
+                    peak = _estimate_device_peak_flops(device_index)
+                    cache_dic['device_peak_flops'] = peak
+                if peak:
+                    util = (block_flops / (peak * (block_ms / 1000.0))) * 100.0
+                    util = max(0.0, util)
+            if util is not None:
+                block_log['estimated_util_percent'] = util
+            cache_dic.setdefault('block_timing_log', []).append(block_log)
 
+        if log_gpu_usage and device_index is not None:
+            if not sync_performed:
+                torch.cuda.synchronize(device_index)
+            stats = GPUMonitor.sample(device_index)
+            if stats is not None:
+                stats.update({
+                    "step": current.get('step'),
+                    "layer": layer,
+                    "module": current.get('module'),
+                    "cache_type": current.get('type'),
+                })
+                cache_dic.setdefault('gpu_usage_log', []).append(stats)
+
+        return x
 
 class FinalLayer(nn.Module):
     """
